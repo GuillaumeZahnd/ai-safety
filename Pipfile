@@ -1,0 +1,11 @@
+[[source]]
+url = "https://pypi.org/simple"
+verify_ssl = true
+name = "pypi"
+
+[packages]
+torch = {version="==2.10.0", index="pypi"}
+numpy = {version="==2.4.2", index="pypi"}
+
+[requires]
+python_version = "3.12"
