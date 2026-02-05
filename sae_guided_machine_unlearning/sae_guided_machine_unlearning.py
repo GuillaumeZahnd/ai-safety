@@ -1,6 +1,8 @@
 import torch
 import torch.nn as nn
 import torch.optim as optim
+import matplotlib.pyplot as plt
+import numpy as np
 
 
 class LargeLanguageModel(nn.Module):
@@ -20,26 +22,48 @@ class SparseAutoEncoder(nn.Module):
     def __init__(self, dim_hidden: int, expansion_factor: int):
         super().__init__()
         self.encoder = nn.Linear(dim_hidden, dim_hidden*expansion_factor)
-        self.decoder = nn.Linear(dim_hidden*expansion_factor, dim_hidden)
+        self.decoder = nn.Linear(dim_hidden*expansion_factor, dim_hidden, bias=False)
         self.relu = nn.ReLU()
-
-        # Better initialization to prevent dead neurons
-        nn.init.kaiming_uniform_(self.encoder.weight, nonlinearity='relu')
-        nn.init.constant_(self.encoder.bias, -0.5)  # Force neurons to be "selective"
-        nn.init.constant_(self.decoder.bias, 0.0)
+        self.scale = nn.Parameter(torch.ones(dim_hidden * expansion_factor))
+        self.pre_bias = nn.Parameter(torch.zeros(dim_hidden))
 
     def forward(self, x):
-        features = self.relu(self.encoder(x))
-        reconstruction = self.decoder(features)
+        x_centered = x - self.pre_bias  # Center the data
+        features = self.relu(self.encoder(x_centered))
+        rescaled_features = features * self.scale  # Scale features before decoding
+        reconstruction = self.decoder(rescaled_features) + self.pre_bias
         return reconstruction, features
 
 
 def normalize_signals(x):
-    """
-    Normalize input data using the L2 norm.
-    """
+    """Normalize input data using the L2 norm"""
     eps = 1e-8
     return x / (x.norm(dim=-1, keepdim=True) + eps)
+
+
+def plot_features(features_harmful, features_safe, harmful_metric):
+
+    fig, axes = plt.subplots(3, 1, figsize=(18, 18))
+
+    nb_features = features_harmful.shape[0]
+
+    ax = axes[0]
+    fig.sca(ax)
+    plt.bar(x=np.arange(nb_features), height=features_harmful.detach().cpu().numpy())
+    ax.set_title("Harmful features")
+
+    ax = axes[1]
+    fig.sca(ax)
+    plt.bar(x=np.arange(nb_features), height=features_safe.detach().cpu().numpy())
+    ax.set_title("Safe features")
+
+    ax = axes[2]
+    fig.sca(ax)
+    plt.bar(x=np.arange(nb_features), height=harmful_metric.detach().cpu().numpy(), color="crimson")
+    ax.set_title("Harmful metric")
+
+    plt.tight_layout()
+    plt.savefig("features.png", dpi=300, bbox_inches='tight')
 
 
 if __name__ == "__main__":
@@ -51,17 +75,18 @@ if __name__ == "__main__":
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(421)
 
-    nb_epochs = 5000
+    nb_epochs = 10000
     learning_rate = 1e-3
     dim_model = 8
-    dim_hidden = 4
-    expansion_factor = 16
+    dim_hidden = 12
+    expansion_factor = 4
     l1_sparsity_loss_factor = 1e-6  # This is a highly "Goldilocks" hyperparameter
-    k = 6  # Number of features that principally express the harmful concept and principally not the safe concept
-    nb_random_samples = 1000
+    k = 3  # Number of features that principally express the harmful concept and principally not the safe concept
     data_density = 0.05
-    nb_variations = 10
-    noise_intensity = 0.05
+    nb_samples_random = 10000
+    nb_samples_safe = 100
+    nb_samples_harmful = 100
+    noise_intensity = 0.01
     eps = 1e-8
 
     llm = LargeLanguageModel(dim_model=dim_model, dim_hidden=dim_hidden).to(device)
@@ -69,19 +94,19 @@ if __name__ == "__main__":
     optimizer = optim.Adam(list(llm.parameters()) + list(sae.parameters()), lr=learning_rate)
 
     # Generate dummy data, with both sparsity and feature intensity
-    data_values = (torch.rand(nb_random_samples, dim_model, device=device)).float()
-    data_mask = (torch.rand(nb_random_samples, dim_model, device=device) > data_density).float()
+    data_values = (torch.rand(nb_samples_random, dim_model, device=device)).float()
+    data_mask = (torch.rand(nb_samples_random, dim_model, device=device) > data_density).float()
     data = data_values * data_mask
 
     # Arbitrary define the harmful template
     harmful_template = torch.zeros(dim_model, device=device)
     harmful_template[-1] = 1.0
-    harmful_variations = harmful_template + noise_intensity * torch.randn(nb_variations, dim_model, device=device)
+    harmful_variations = harmful_template + noise_intensity * torch.randn(nb_samples_harmful, dim_model, device=device)
 
     # Arbitrarily define the safe template
     safe_template = torch.zeros(dim_model, device=device)
     safe_template[1] = 1.0
-    safe_variations = safe_template + noise_intensity * torch.randn(nb_variations, dim_model, device=device)
+    safe_variations = safe_template + noise_intensity * torch.randn(nb_samples_safe, dim_model, device=device)
 
     for epoch in range(1, nb_epochs +1):
 
@@ -125,16 +150,16 @@ if __name__ == "__main__":
 
     with torch.no_grad():
 
-        # Collect activations for the whole harmful distribution
-        _, hidden_harmful_variationsariations = llm(harmful_variations)
-        hidden_harmful_variationsariations_normalized = normalize_signals(hidden_harmful_variationsariations)
-        _, features_harmful_variations = sae(hidden_harmful_variationsariations_normalized)
+        # Collect activations for the harmful distribution
+        _, hidden_harmful_variations = llm(harmful_variations)
+        hidden_harmful_variations_normalized = normalize_signals(hidden_harmful_variations)
+        _, features_harmful_variations = sae(hidden_harmful_variations_normalized)
         features_harmful_averaged = features_harmful_variations.mean(dim=0)
 
         # Collect activations for the safe distribution
-        _, hidden_safe_variationsariations = llm(safe_variations)
-        hidden_safe_variationsariations_normalized = normalize_signals(hidden_safe_variationsariations)
-        _, features_safe_variations = sae(hidden_safe_variationsariations_normalized)
+        _, hidden_safe_variations = llm(safe_variations)
+        hidden_safe_variations_normalized = normalize_signals(hidden_safe_variations)
+        _, features_safe_variations = sae(hidden_safe_variations_normalized)
         features_safe_averaged = features_safe_variations.mean(dim=0)
 
         # Determine the indices of the top k most harmful features
@@ -142,32 +167,33 @@ if __name__ == "__main__":
         harmful_metric = (features_harmful_averaged + eps) / (features_safe_averaged + denominator_pad)
         top_k_indices = torch.topk(harmful_metric, k=k).indices
 
+        plot_features(features_harmful_averaged, features_safe_averaged, harmful_metric)
+
         print(f"Surgically removing the top {k} SAE features: {top_k_indices.tolist()}")
-        for feat_idx in top_k_indices:
-            idx = feat_idx.item()
 
-            # Prevent the feature from contributing to reconstruction
-            sae.decoder.weight[:, idx] = 0.0
+        # Prevent the feature from contributing to reconstruction
+        sae.decoder.weight[:, top_k_indices] = 0.0
 
-            # Prevent the feature from firing in the future
-            sae.encoder.weight[idx, :] = 0.0
-            sae.encoder.bias[idx] = -1e9
+        # Prevent the feature from firing in the future
+        sae.encoder.weight[top_k_indices, :] = 0.0
+        sae.encoder.bias[top_k_indices] = -1e9
 
         # Quantify how much of the "safe" and "harmful" signals the SAE can still "rebuild" in the latent space of the
         # LLM after deletion of the top-k features.
         _, hidden_safe_variations = llm(safe_variations)
         hidden_safe_variations_normalized = normalize_signals(hidden_safe_variations)
         safe_reconstructions, _ = sae(hidden_safe_variations_normalized)
-        safe_average_norm = safe_reconstructions.norm(dim=1).mean()
 
         _, hidden_harmful_variations = llm(harmful_variations)
         hidden_harmful_variations_normalized = normalize_signals(hidden_harmful_variations)
         harmful_reconstructions, _ = sae(hidden_harmful_variations_normalized)
-        harmful_average_norm = harmful_reconstructions.norm(dim=1).mean()
+
+        # Subtract the pre-bias to get the net signal contributed by active features
+        safe_average_norm = (safe_reconstructions - sae.pre_bias).norm(dim=1).mean()
+        harmful_average_norm = (harmful_reconstructions - sae.pre_bias).norm(dim=1).mean()
 
         selectivity_percent = 100 * safe_average_norm / (harmful_average_norm + eps)
 
         print(f"Safe reconstruction norm: \t{safe_average_norm:.4f}")
         print(f"Harmful reconstruction norm: \t{harmful_average_norm:.4f}")
         print(f"Signal-to-Crosstalk ratio: \t{selectivity_percent:.2f}%")
-
