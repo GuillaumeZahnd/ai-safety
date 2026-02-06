@@ -1,8 +1,8 @@
 import torch
 import torch.nn as nn
 import torch.optim as optim
-import matplotlib.pyplot as plt
-import numpy as np
+
+from viz_utils import plot_features
 
 
 class LargeLanguageModel(nn.Module):
@@ -41,31 +41,6 @@ def normalize_signals(x):
     return x / (x.norm(dim=-1, keepdim=True) + eps)
 
 
-def plot_features(features_harmful, features_safe, harmful_metric):
-
-    fig, axes = plt.subplots(3, 1, figsize=(18, 18))
-
-    nb_features = features_harmful.shape[0]
-
-    ax = axes[0]
-    fig.sca(ax)
-    plt.bar(x=np.arange(nb_features), height=features_harmful.detach().cpu().numpy())
-    ax.set_title("Harmful features")
-
-    ax = axes[1]
-    fig.sca(ax)
-    plt.bar(x=np.arange(nb_features), height=features_safe.detach().cpu().numpy())
-    ax.set_title("Safe features")
-
-    ax = axes[2]
-    fig.sca(ax)
-    plt.bar(x=np.arange(nb_features), height=harmful_metric.detach().cpu().numpy(), color="crimson")
-    ax.set_title("Harmful metric")
-
-    plt.tight_layout()
-    plt.savefig("features.png", dpi=300, bbox_inches='tight')
-
-
 if __name__ == "__main__":
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -75,19 +50,23 @@ if __name__ == "__main__":
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(421)
 
+    # Hyperparameters independant of the unlearning process
     nb_epochs = 10000
     learning_rate = 1e-3
-    dim_model = 8
-    dim_hidden = 12
-    expansion_factor = 4
-    l1_sparsity_loss_factor = 1e-6  # This is a highly "Goldilocks" hyperparameter
-    k = 3  # Number of features that principally express the harmful concept and principally not the safe concept
-    data_density = 0.05
+    dim_model = 8  # Length if the input data
+    dim_hidden = 12  # Dimension of the latent features
+    data_density = 0.05  # Control the inherent sparsity of the raw data
     nb_samples_random = 10000
+    eps = 1e-8
+
+    # Hyperparameters specific to the unlearning process
+    expansion_factor = 32 #4  # Sparse autoencoder expansion factor (Number of features = expansion_factor * dim_hidden)
+    l1_sparsity_loss_factor = 1e-6#1e-6  # Enforce feature sparsity (this is a highly "Goldilocks" hyperparameter)
+    leakage_threshold = 0.05  # Penalty on the harmful metric, enforcing the selected features to be actually harmful
+    k = 20  # Number of features that principally express the harmful concept and rather not the safe concept
     nb_samples_safe = 100
     nb_samples_harmful = 100
-    noise_intensity = 0.01
-    eps = 1e-8
+    noise_intensity = 0.03  # Control the variability of the raw data intensity
 
     llm = LargeLanguageModel(dim_model=dim_model, dim_hidden=dim_hidden).to(device)
     sae = SparseAutoEncoder(dim_hidden=dim_hidden, expansion_factor=expansion_factor).to(device)
@@ -163,11 +142,10 @@ if __name__ == "__main__":
         features_safe_averaged = features_safe_variations.mean(dim=0)
 
         # Determine the indices of the top k most harmful features
-        denominator_pad = 0.01
-        harmful_metric = (features_harmful_averaged + eps) / (features_safe_averaged + denominator_pad)
+        harmful_metric = (features_harmful_averaged + eps) / (features_safe_averaged + leakage_threshold)
         top_k_indices = torch.topk(harmful_metric, k=k).indices
 
-        plot_features(features_harmful_averaged, features_safe_averaged, harmful_metric)
+        plot_features(features_harmful_averaged, features_safe_averaged, harmful_metric, top_k_indices)
 
         print(f"Surgically removing the top {k} SAE features: {top_k_indices.tolist()}")
 
